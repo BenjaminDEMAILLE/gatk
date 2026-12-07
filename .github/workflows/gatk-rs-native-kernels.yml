@@ -1,0 +1,137 @@
+name: gatk-rs native kernels
+
+# CI only (branch rust-native-kernels-ci, never part of the upstream PR).
+# 1. Build libgatk_native from IPNP-BIPN/gatk-rs for linux x86-64 and arm64, and the gatk-rs-native jar.
+# 2. Run GATK's own unit, integration and spark test partitions at local[4] with every kernel on Rust:
+#    testsettings.gradle maps FASTEST_AVAILABLE, the BGZF codec, BWA-MEM and fermi-lite to the library
+#    named by GATK_RS_NATIVE_LIBRARY.
+# 3. Run BwaSpark, HaplotypeCallerSpark and MarkDuplicatesSpark on a standalone Spark cluster (one master,
+#    two workers, in containers) with the Rust kernels, and compare the decompressed output with GKL's
+#    (and, for HaplotypeCaller, with Java LOGLESS_CACHING + Java Smith-Waterman, the bits RUST targets).
+# Free runners only.
+on:
+  push:
+    branches: [rust-native-kernels-ci]
+  workflow_dispatch:
+    inputs:
+      gatk-rs-ref:
+        description: IPNP-BIPN/gatk-rs ref to build libgatk_native from
+        default: phase5/gatk-native
+
+env:
+  GATK_RS_REF: ${{ inputs.gatk-rs-ref || 'phase5/gatk-native' }}
+  GRADLE_OPTS: -Xmx2048m -Dorg.gradle.daemon=false
+  TERM: dumb
+
+jobs:
+  native:
+    name: libgatk_native ${{ matrix.platform }}
+    strategy:
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: IPNP-BIPN/gatk-rs
+          ref: ${{ env.GATK_RS_REF }}
+      - name: Build against glibc 2.31
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/native \
+            rust:1.98-bullseye cargo build --release -p gatk-native
+          sudo chown -R "$(id -u)" target
+          cp target/native/release/libgatk_native.so .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: libgatk_native.so
+
+  jar:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: IPNP-BIPN/gatk-rs
+          ref: ${{ env.GATK_RS_REF }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: natives
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.10.2 }
+      - name: The jar, with both Linux libraries, in a Maven directory
+        working-directory: crates/gatk-native/java
+        run: |
+          for platform in linux-x86_64 linux-aarch64; do
+            mkdir -p build/natives/io/github/ipnpbipn/gatkrs/native/$platform
+            cp "$GITHUB_WORKSPACE"/natives/native-$platform/libgatk_native.so build/natives/io/github/ipnpbipn/gatkrs/native/$platform/
+          done
+          gradle test publishToMavenLocal -Dmaven.repo.local="$GITHUB_WORKSPACE/maven"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gatk-rs-native-maven
+          path: maven
+
+  tests:
+    name: GATK ${{ matrix.test-type }} tests, Rust kernels, ${{ matrix.platform }}
+    needs: jar
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x86_64, linux-aarch64]
+        test-type: [unit, integration, variantcalling]
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-24.04 }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TEST_TYPE: ${{ matrix.test-type }}
+      GATK_TEST_SPARK_CORES: 4
+    steps:
+      - uses: actions/checkout@v4
+        with: { lfs: false }
+      - name: Pull the large test files
+        run: git lfs pull --include "src/test/resources/large/**"
+      - uses: actions/download-artifact@v4
+        with: { name: gatk-rs-native-maven, path: ~/.m2/repository }
+      - uses: actions/download-artifact@v4
+        with: { name: 'native-${{ matrix.platform }}', path: native }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Test with GATK_RS_NATIVE_LIBRARY set
+        run: GATK_RS_NATIVE_LIBRARY="$PWD/native/libgatk_native.so" ./gradlew test --continue
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.platform }}-${{ matrix.test-type }}
+          path: build/test-results/test/*.xml
+
+  spark-cluster:
+    name: Standalone Spark cluster, Rust kernels against GKL
+    needs: jar
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { lfs: false }
+      - name: Pull the inputs
+        run: git lfs pull --include "src/test/resources/large/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.*,src/test/resources/large/human_g1k_v37.20.21.*"
+      - uses: actions/download-artifact@v4
+        with: { name: gatk-rs-native-maven, path: ~/.m2/repository }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Build gatk-spark.jar
+        run: |
+          ./gradlew sparkJar
+          sudo apt-get install -y samtools
+      - name: BwaSpark, MarkDuplicatesSpark and HaplotypeCallerSpark on one master and two workers
+        run: scripts/gatk-rs/spark-cluster-check.sh . build/libs/gatk-spark.jar
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spark-cluster-out
+          path: cluster-out

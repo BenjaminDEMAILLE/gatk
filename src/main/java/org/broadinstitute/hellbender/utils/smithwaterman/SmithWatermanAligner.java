@@ -43,6 +43,9 @@ public interface SmithWatermanAligner extends Closeable {
          */
 
         FASTEST_AVAILABLE( () -> {
+            if (Boolean.getBoolean("gatk.rust.default")) {  // gatk-rs CI only: run the whole suite on the Rust kernel
+                return Implementation.valueOf("RUST").createAligner();  // valueOf: RUST is declared after this constant
+            }
             try {
                 final SmithWatermanIntelAligner aligner = new SmithWatermanIntelAligner();
                 logger.info("Using AVX accelerated SmithWaterman implementation");

@@ -36,6 +36,15 @@ tasks.withType(Test) {
     }
 
     systemProperty "samjdk.use_async_io_read_samtools", "false"
+    // gatk-rs CI only: with GATK_RS_NATIVE_LIBRARY set, every FASTEST_AVAILABLE kernel, the BGZF codec,
+    // BWA-MEM and fermi-lite run on that library, in every test JVM.
+    final gatkRsNative = System.getenv("GATK_RS_NATIVE_LIBRARY")
+    if (gatkRsNative) {
+        systemProperty "gatk.rust.default", "true"
+        systemProperty "gatkrs.native.library", gatkRsNative
+        systemProperty "LIBBWA_PATH", gatkRsNative
+        systemProperty "LIBFML_PATH", gatkRsNative
+    }
     systemProperty "samjdk.use_async_io_write_samtools", "true"
     systemProperty "samjdk.use_async_io_write_tribble", "false"
     systemProperty "samjdk.compression_level", "2"

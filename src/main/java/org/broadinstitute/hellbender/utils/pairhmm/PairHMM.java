@@ -83,6 +83,9 @@ public abstract class PairHMM implements Closeable{
             3. LOGLESS_CACHING
          */
         FASTEST_AVAILABLE(args -> {
+            if (Boolean.getBoolean("gatk.rust.default")) {  // gatk-rs CI only: run the whole suite on the Rust kernel
+                return Implementation.RUST.makeNewHMM(args);
+            }
             try {
                 final VectorLoglessPairHMM hmm = new VectorLoglessPairHMM(VectorLoglessPairHMM.Implementation.OMP, args);
                 logger.info("Using the OpenMP multi-threaded AVX-accelerated native PairHMM implementation");

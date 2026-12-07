@@ -199,12 +199,12 @@ public abstract class CommandLineProgram implements CommandLinePluginProvider {
         }
 
         //Set defaults (note: setting them here means they are not controllable by the user)
-        if (useRustDeflater) {
+        if (useRustDeflater || (Boolean.getBoolean("gatk.rust.default") && !useJdkDeflater)) {
             BlockCompressedOutputStream.setDefaultDeflaterFactory(newRustFactory(RustDeflaterFactory::new));
         } else if (! useJdkDeflater) {
             BlockCompressedOutputStream.setDefaultDeflaterFactory(new IntelDeflaterFactory());
         }
-        if (useRustInflater) {
+        if (useRustInflater || (Boolean.getBoolean("gatk.rust.default") && !useJdkInflater)) {
             BlockGunzipper.setDefaultInflaterFactory(newRustFactory(RustInflaterFactory::new));
         } else if (! useJdkInflater) {
             BlockGunzipper.setDefaultInflaterFactory(new IntelInflaterFactory());
