@@ -129,7 +129,7 @@ jobs:
           ./gradlew sparkJar
           sudo apt-get install -y samtools
       - name: BwaSpark, MarkDuplicatesSpark and HaplotypeCallerSpark on one master and two workers
-        run: scripts/gatk-rs/spark-cluster-check.sh . build/libs/gatk-spark.jar
+        run: scripts/gatk-rs/spark-cluster-check.sh . build/libs/gatk-package-*-spark.jar
       - if: always()
         uses: actions/upload-artifact@v4
         with:
