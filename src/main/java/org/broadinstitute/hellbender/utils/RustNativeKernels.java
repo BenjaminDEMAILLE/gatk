@@ -1,6 +1,8 @@
 package org.broadinstitute.hellbender.utils;
 
 import io.github.ipnpbipn.gatkrs.RustNativeLibrary;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemIndex;
 import org.broadinstitute.hellbender.utils.fermi.FermiLiteAssembler;
@@ -21,6 +23,8 @@ import java.util.function.Supplier;
  * executors, which apply it where they open an index or make an assembler.
  */
 public final class RustNativeKernels {
+    private static final Logger logger = LogManager.getLogger(RustNativeKernels.class);
+
     public static final String BWA_PROPERTY = "gatk.rust.bwa";
     public static final String FERMI_LITE_PROPERTY = "gatk.rust.fermilite";
 
@@ -84,5 +88,6 @@ public final class RustNativeKernels {
             throw new UserException.HardwareFeatureException("The Rust " + kernel + " was selected, but this JVM had already loaded "
                     + kernel + " " + loaded + " (" + libraryProperty + "=" + System.getProperty(libraryProperty) + ").");
         }
+        logger.info("Using the Rust " + kernel + " of gatk-rs-native: " + loaded);
     }
 }
