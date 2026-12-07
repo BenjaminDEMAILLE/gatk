@@ -28,6 +28,7 @@ services:
   master:
     image: $IMAGE
     user: root
+    working_dir: /tmp
     hostname: master
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
     ports: ["18080:8080"]
@@ -35,7 +36,8 @@ services:
   worker1: &worker
     image: $IMAGE
     user: root
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker --cores 2 --memory $WORKER_MEMORY spark://master:7077
+    working_dir: /tmp
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker --work-dir /spark-work --cores 2 --memory $WORKER_MEMORY spark://master:7077
     depends_on: [master]
     volumes: [$VOLUMES]
   worker2: *worker
@@ -57,9 +59,9 @@ cluster() {
     --class org.broadinstitute.hellbender.Main "$JAR" "$@" --spark-master spark://master:7077
 }
 # The executor logs of every application so far, from both workers.
-executor_logs() { for w in worker1 worker2; do dc exec -T "$w" sh -c 'cat /opt/spark/work/*/*/stderr 2>/dev/null' || true; done; }
+executor_logs() { for w in worker1 worker2; do dc exec -T "$w" sh -c 'cat /spark-work/*/*/stderr 2>/dev/null' || true; done; }
 # Fails unless executors on both workers ran an application.
-both_workers_ran() { for w in worker1 worker2; do dc exec -T "$w" sh -c 'ls /opt/spark/work/*/*/stderr >/dev/null 2>&1' || { echo "no executor ran on $w"; exit 1; }; done; }
+both_workers_ran() { for w in worker1 worker2; do dc exec -T "$w" sh -c 'ls /spark-work/*/*/stderr >/dev/null 2>&1' || { echo "no executor ran on $w"; exit 1; }; done; }
 same_records() { diff <(samtools view "$1") <(samtools view "$2") > /dev/null && echo "identical records: $1 $2" || { echo "records differ: $1 $2"; return 1; }; }
 
 BWA="$W/src/test/resources/org/broadinstitute/hellbender/tools/spark/bwa/BwaSpark"
