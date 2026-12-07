@@ -8,9 +8,11 @@ import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.serializer.KryoSerializer;
 import org.broadinstitute.hellbender.exceptions.UserException;
+import org.broadinstitute.hellbender.utils.RustNativeKernels;
 import org.broadinstitute.hellbender.utils.Utils;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -27,6 +29,8 @@ public final class SparkContextFactory {
     private static final String TEST_JSON_KEYFILE_ENV_VARIABLE = "HELLBENDER_JSON_SERVICE_ACCOUNT_KEY";
 
     private static final Logger logger = LogManager.getLogger(SparkContextFactory.class);
+
+    private static final String EXECUTOR_JAVA_OPTIONS = "spark.executor.extraJavaOptions";
 
     /**
      * GATK will not run without these properties
@@ -175,6 +179,13 @@ public final class SparkContextFactory {
         suggestedProperties.forEach(sparkConf::setIfMissing);
         MANDATORY_PROPERTIES.forEach(sparkConf::set);
         overridingProperties.forEach(sparkConf::set);
+
+        // Executors are other JVMs: the Rust kernels selected here reach them as system properties.
+        final List<String> rustKernels = RustNativeKernels.javaOptions();
+        if (!rustKernels.isEmpty()) {
+            final String existing = sparkConf.get(EXECUTOR_JAVA_OPTIONS, "");
+            sparkConf.set(EXECUTOR_JAVA_OPTIONS, (existing + " " + String.join(" ", rustKernels)).trim());
+        }
 
         return sparkConf;
     }

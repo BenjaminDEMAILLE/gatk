@@ -4,6 +4,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.intel.gkl.compression.IntelDeflaterFactory;
 import com.intel.gkl.compression.IntelInflaterFactory;
+import io.github.ipnpbipn.gatkrs.RustDeflaterFactory;
+import io.github.ipnpbipn.gatkrs.RustInflaterFactory;
 import htsjdk.samtools.Defaults;
 import htsjdk.samtools.metrics.Header;
 import htsjdk.samtools.metrics.MetricBase;
@@ -18,6 +20,7 @@ import org.broadinstitute.barclay.argparser.*;
 import org.broadinstitute.hellbender.engine.GATKPath;
 import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.utils.LoggingUtils;
+import org.broadinstitute.hellbender.utils.RustNativeKernels;
 import org.broadinstitute.hellbender.utils.Utils;
 import org.broadinstitute.hellbender.utils.config.ConfigFactory;
 import org.broadinstitute.hellbender.utils.gcs.BucketUtils;
@@ -80,6 +83,18 @@ public abstract class CommandLineProgram implements CommandLinePluginProvider {
 
     @Argument(fullName = StandardArgumentDefinitions.USE_JDK_INFLATER_LONG_NAME, shortName = StandardArgumentDefinitions.USE_JDK_INFLATER_SHORT_NAME, doc = "Whether to use the JdkInflater (as opposed to IntelInflater)", common=true)
     public boolean useJdkInflater = false;
+
+    @Argument(fullName = StandardArgumentDefinitions.USE_RUST_DEFLATER_LONG_NAME, doc = "Whether to use the Rust deflater of gatk-rs-native, which writes IntelDeflater's bytes on any CPU (as opposed to IntelDeflater)", common=true, mutex = {StandardArgumentDefinitions.USE_JDK_DEFLATER_LONG_NAME})
+    public boolean useRustDeflater = false;
+
+    @Argument(fullName = StandardArgumentDefinitions.USE_RUST_INFLATER_LONG_NAME, doc = "Whether to use the Rust inflater of gatk-rs-native (as opposed to IntelInflater)", common=true, mutex = {StandardArgumentDefinitions.USE_JDK_INFLATER_LONG_NAME})
+    public boolean useRustInflater = false;
+
+    @Argument(fullName = StandardArgumentDefinitions.USE_RUST_BWA_LONG_NAME, doc = "Whether to align with the Rust BWA-MEM of gatk-rs-native (as opposed to gatk-bwamem-jni), here and in Spark executors", common=true)
+    public boolean useRustBwa = false;
+
+    @Argument(fullName = StandardArgumentDefinitions.USE_RUST_FERMI_LITE_LONG_NAME, doc = "Whether to assemble with the Rust fermi-lite of gatk-rs-native (as opposed to gatk-fermilite-jni), here and in Spark executors", common=true)
+    public boolean useRustFermiLite = false;
 
     @Argument(fullName = StandardArgumentDefinitions.NIO_MAX_REOPENS_LONG_NAME, shortName = StandardArgumentDefinitions.NIO_MAX_REOPENS_SHORT_NAME, doc = "If the GCS bucket channel errors out, how many times it will attempt to re-initiate the connection", optional = true)
     public int NIO_MAX_REOPENS = ConfigFactory.getInstance().getGATKConfig().gcsMaxRetries();
@@ -184,11 +199,21 @@ public abstract class CommandLineProgram implements CommandLinePluginProvider {
         }
 
         //Set defaults (note: setting them here means they are not controllable by the user)
-        if (! useJdkDeflater) {
+        if (useRustDeflater) {
+            BlockCompressedOutputStream.setDefaultDeflaterFactory(newRustFactory(RustDeflaterFactory::new));
+        } else if (! useJdkDeflater) {
             BlockCompressedOutputStream.setDefaultDeflaterFactory(new IntelDeflaterFactory());
         }
-        if (! useJdkInflater) {
+        if (useRustInflater) {
+            BlockGunzipper.setDefaultInflaterFactory(newRustFactory(RustInflaterFactory::new));
+        } else if (! useJdkInflater) {
             BlockGunzipper.setDefaultInflaterFactory(new IntelInflaterFactory());
+        }
+        if (useRustBwa) {
+            RustNativeKernels.selectBwa();
+        }
+        if (useRustFermiLite) {
+            RustNativeKernels.selectFermiLite();
         }
 
         BucketUtils.setGlobalNIODefaultOptions(NIO_MAX_REOPENS, NIO_PROJECT_FOR_REQUESTER_PAYS);
@@ -440,9 +465,11 @@ public abstract class CommandLineProgram implements CommandLinePluginProvider {
         ConfigFactory.logConfigFields(ConfigFactory.getInstance().getGATKConfig(), Log.LogLevel.DEBUG);
 
         final boolean usingIntelDeflater = (BlockCompressedOutputStream.getDefaultDeflaterFactory() instanceof IntelDeflaterFactory && ((IntelDeflaterFactory)BlockCompressedOutputStream.getDefaultDeflaterFactory()).usingIntelDeflater());
-        logger.info("Deflater: " + (usingIntelDeflater ? "IntelDeflater": "JdkDeflater"));
+        final boolean usingRustDeflater = BlockCompressedOutputStream.getDefaultDeflaterFactory() instanceof RustDeflaterFactory;
+        logger.info("Deflater: " + (usingRustDeflater ? "RustDeflater" : usingIntelDeflater ? "IntelDeflater": "JdkDeflater"));
         final boolean usingIntelInflater = (BlockGunzipper.getDefaultInflaterFactory() instanceof IntelInflaterFactory && ((IntelInflaterFactory)BlockGunzipper.getDefaultInflaterFactory()).usingIntelInflater());
-        logger.info("Inflater: " + (usingIntelInflater ? "IntelInflater": "JdkInflater"));
+        final boolean usingRustInflater = BlockGunzipper.getDefaultInflaterFactory() instanceof RustInflaterFactory;
+        logger.info("Inflater: " + (usingRustInflater ? "RustInflater" : usingIntelInflater ? "IntelInflater": "JdkInflater"));
 
         logger.info("GCS max retries/reopens: " + BucketUtils.getCloudStorageConfiguration(NIO_MAX_REOPENS, "").maxChannelReopens());
         if (Strings.isNullOrEmpty(NIO_PROJECT_FOR_REQUESTER_PAYS)) {
@@ -543,5 +570,16 @@ public abstract class CommandLineProgram implements CommandLinePluginProvider {
             }
         }
         
+    }
+
+    /**
+     * A factory of gatk-rs-native, or a {@link UserException} saying why its library cannot be loaded here.
+     */
+    private static <T> T newRustFactory(final java.util.function.Supplier<T> factory) {
+        try {
+            return factory.get();
+        } catch (final IllegalStateException e) {
+            throw new UserException.HardwareFeatureException("The Rust deflater/inflater of gatk-rs-native cannot be used here: " + e.getMessage());
+        }
     }
 }

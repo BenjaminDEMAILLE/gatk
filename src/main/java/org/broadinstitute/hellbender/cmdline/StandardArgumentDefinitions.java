@@ -108,6 +108,10 @@ public final class StandardArgumentDefinitions {
     public static final String USE_JDK_DEFLATER_SHORT_NAME = "jdk-deflater";
     public static final String USE_JDK_INFLATER_LONG_NAME = "use-jdk-inflater";
     public static final String USE_JDK_INFLATER_SHORT_NAME = "jdk-inflater";
+    public static final String USE_RUST_DEFLATER_LONG_NAME = "use-rust-deflater";
+    public static final String USE_RUST_INFLATER_LONG_NAME = "use-rust-inflater";
+    public static final String USE_RUST_BWA_LONG_NAME = "use-rust-bwa";
+    public static final String USE_RUST_FERMI_LITE_LONG_NAME = "use-rust-fermi-lite";
     public static final String NIO_MAX_REOPENS_LONG_NAME = "gcs-max-retries";
     public static final String NIO_MAX_REOPENS_SHORT_NAME = "gcs-retries";
     public static final String NIO_PROJECT_FOR_REQUESTER_PAYS_LONG_NAME = "gcs-project-for-requester-pays";

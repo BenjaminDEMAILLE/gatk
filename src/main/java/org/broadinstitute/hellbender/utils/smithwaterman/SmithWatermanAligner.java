@@ -1,5 +1,6 @@
 package org.broadinstitute.hellbender.utils.smithwaterman;
 
+import io.github.ipnpbipn.gatkrs.RustSmithWaterman;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWOverhangStrategy;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWParameters;
 import org.broadinstitute.hellbender.exceptions.UserException;
@@ -61,6 +62,18 @@ public interface SmithWatermanAligner extends Closeable {
             return aligner;
         }
         ),
+
+        /**
+         * use the Rust Smith-Waterman aligner of gatk-rs-native, which gives the Java implementation's answers on any CPU
+         */
+        RUST( () -> {
+            final RustSmithWaterman aligner = new RustSmithWaterman();
+            if (!aligner.load(null)) {
+                throw new UserException.HardwareFeatureException("The Rust SmithWaterman library of gatk-rs-native could not be loaded on this platform.");
+            }
+            logger.info("Using the Rust native SmithWaterman implementation");
+            return new SWNativeAlignerWrapper(aligner);
+        }),
 
         /**
          * use the pure java implementation of Smith-Waterman, works on all hardware

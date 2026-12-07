@@ -6,6 +6,7 @@ import org.broadinstitute.hellbender.exceptions.GATKException;
 import org.broadinstitute.hellbender.tools.spark.sv.utils.*;
 import org.broadinstitute.hellbender.tools.spark.utils.HopscotchMultiMapSpark;
 import org.broadinstitute.hellbender.utils.BaseUtils;
+import org.broadinstitute.hellbender.utils.RustNativeKernels;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemAligner;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemAlignment;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemIndexCache;
@@ -69,6 +70,7 @@ public final class FermiLiteAssemblyHandler implements FindBreakpointEvidenceSpa
         }
 
         // assemble the reads
+        RustNativeKernels.applyFermiLite();
         final FermiLiteAssembler assembler = new FermiLiteAssembler();
         if ( popVariantBubbles ) {
             final int MAG_F_AGGRESSIVE = 0x20; // pop variant bubbles (not default)

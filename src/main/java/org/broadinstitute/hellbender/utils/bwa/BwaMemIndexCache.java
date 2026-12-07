@@ -2,6 +2,7 @@ package org.broadinstitute.hellbender.utils.bwa;
 
 import org.apache.spark.api.java.JavaSparkContext;
 import org.broadinstitute.hellbender.exceptions.GATKException;
+import org.broadinstitute.hellbender.utils.RustNativeKernels;
 import org.broadinstitute.hellbender.utils.Utils;
 
 import java.util.*;
@@ -20,6 +21,8 @@ public class BwaMemIndexCache {
      */
     public static synchronized BwaMemIndex getInstance( final String indexImageFile ) {
         Utils.nonNull(indexImageFile, "the index image file name provided cannot be null");
+        // On a Spark executor this is the first BWA call, so this is where the driver's choice takes effect.
+        RustNativeKernels.applyBwa();
         if (!instances.containsKey(indexImageFile)) {
             instances.put(indexImageFile, new BwaMemIndex(indexImageFile));
         }

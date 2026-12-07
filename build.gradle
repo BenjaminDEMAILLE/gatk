@@ -76,6 +76,7 @@ final log4j2Version = System.getProperty('log4j2Version', '2.24.1')
 final testNGVersion = System.getProperty('testNGVersion', '7.7.0')
 final googleCloudNioVersion = System.getProperty('googleCloudNioVersion','0.127.8')
 final gklVersion = System.getProperty('gklVersion', '0.9.1')
+final gatkRsNativeVersion = System.getProperty('gatkRsNativeVersion', '0.1.0')
 
 final baseJarName = 'gatk'
 final secondaryBaseJarName = 'hellbender'
@@ -345,6 +346,8 @@ dependencies {
 
     implementation 'org.broadinstitute:gatk-bwamem-jni:1.0.4'
     implementation 'org.broadinstitute:gatk-fermilite-jni:1.2.0'
+    // The Rust kernels (gatk-rs crates/gatk-native), selected per kernel with a RUST option; GKL stays the default.
+    implementation 'io.github.ipnp-bipn:gatk-rs-native:' + gatkRsNativeVersion
 
     implementation 'org.broadinstitute:http-nio:1.1.1'
 

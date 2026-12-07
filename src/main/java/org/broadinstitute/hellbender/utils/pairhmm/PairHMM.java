@@ -70,6 +70,12 @@ public abstract class PairHMM implements Closeable{
             logger.info("Using the OpenMP multi-threaded AVX-accelerated native PairHMM implementation");
             return hmm;
         }),
+        /* The Rust implementation of LOGLESS_CACHING in gatk-rs-native, called through JNI on any CPU. Throws if its library cannot be loaded */
+        RUST(args -> {
+            final VectorLoglessPairHMM hmm = new VectorLoglessPairHMM(VectorLoglessPairHMM.Implementation.RUST, args);
+            logger.info("Using the Rust native PairHMM implementation");
+            return hmm;
+        }),
         /* Uses the fastest available PairHMM implementation supported on the platform.
            Order of precedence:
             1. AVX_LOGLESS_CACHING_OMP

@@ -5,6 +5,7 @@ import htsjdk.samtools.reference.FastaReferenceWriter;
 import org.broadinstitute.hellbender.exceptions.GATKException;
 import org.broadinstitute.hellbender.tools.spark.sv.discovery.alignment.AlignedContig;
 import org.broadinstitute.hellbender.tools.spark.sv.discovery.alignment.AlignmentInterval;
+import org.broadinstitute.hellbender.utils.RustNativeKernels;
 import org.broadinstitute.hellbender.utils.Utils;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemAligner;
 import org.broadinstitute.hellbender.utils.bwa.BwaMemAlignment;
@@ -64,6 +65,7 @@ public class SingleSequenceReferenceAligner<T, U> implements AutoCloseable {
         this.alignmentOf = Utils.nonNull(alignmentOf);
         this.alignmentFilter = Utils.nonNull(alignmentFilter);
         Utils.validate(bases.length > 0, "the reference contig bases sequence must have at least one base");
+        RustNativeKernels.applyBwa();
         try {
             final File fasta = IOUtils.createTempFile("ssvh-temp", ".fasta");
             image = new File(fasta.getParentFile(), fasta.getName().replace(".fasta", ".img"));

@@ -12,6 +12,8 @@ import org.testng.SkipException;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
+import org.broadinstitute.hellbender.exceptions.UserException;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -106,6 +108,23 @@ public class FindBreakpointEvidenceSparkIntegrationTest extends CommandLineProgr
     public void testFindBreakpointRunnableLocal(final FindBreakpointEvidenceSparkIntegrationTestArgs params) throws IOException {
         final List<String> args = Arrays.asList( new ArgumentsBuilder().addRaw(params.getCommandLine()).getArgsArray() );
         runCommandLine(args);
+
+        final File actualSAMfile = new File(params.outputDir, "assemblies.sam");
+        final File expectedSAMfile = IOUtils.getPath(params.expectedAlignedContigsLoc).toFile();
+        IntegrationTestSpec.assertEqualTextFiles(actualSAMfile, expectedSAMfile);
+    }
+
+    /** The same run with the Rust BWA-MEM and fermi-lite of gatk-rs-native, which must write the same contigs. */
+    @Test(dataProvider = "findBreakpointEvidenceSparkIntegrationTest", groups = "sv")
+    public void testFindBreakpointRunnableLocalWithRustKernels(final FindBreakpointEvidenceSparkIntegrationTestArgs params) throws IOException {
+        final List<String> args = Arrays.asList( new ArgumentsBuilder().addRaw(params.getCommandLine())
+                .addRaw("--" + StandardArgumentDefinitions.USE_RUST_BWA_LONG_NAME)
+                .addRaw("--" + StandardArgumentDefinitions.USE_RUST_FERMI_LITE_LONG_NAME).getArgsArray() );
+        try {
+            runCommandLine(args);
+        } catch (final UserException.HardwareFeatureException e) {
+            throw new SkipException("The Rust BWA-MEM or fermi-lite cannot be selected in this JVM", e);
+        }
 
         final File actualSAMfile = new File(params.outputDir, "assemblies.sam");
         final File expectedSAMfile = IOUtils.getPath(params.expectedAlignedContigsLoc).toFile();

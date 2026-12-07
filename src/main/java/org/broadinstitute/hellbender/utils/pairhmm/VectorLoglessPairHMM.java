@@ -3,6 +3,7 @@ package org.broadinstitute.hellbender.utils.pairhmm;
 import com.intel.gkl.pairhmm.IntelPairHmm;
 import com.intel.gkl.pairhmm.IntelPairHmmOMP;
 import com.intel.gkl.pairhmm.IntelPairHmmFpga;
+import io.github.ipnpbipn.gatkrs.RustPairHmm;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.broadinstitute.gatk.nativebindings.pairhmm.HaplotypeDataHolder;
@@ -35,6 +36,10 @@ public final class VectorLoglessPairHMM extends LoglessPairHMM {
          * OpenMP multi-threaded AVX-accelerated version of PairHMM
          */
         OMP,
+        /**
+         * The Rust PairHMM of gatk-rs-native: LOGLESS_CACHING's arithmetic in double precision, on any CPU
+         */
+        RUST,
     }
 
     private static final Logger logger = LogManager.getLogger(VectorLoglessPairHMM.class);
@@ -74,6 +79,13 @@ public final class VectorLoglessPairHMM extends LoglessPairHMM {
                 }
                 break;
 
+            case RUST:
+                pairHmm = new RustPairHmm();
+                isSupported = pairHmm.load(null);
+                if (!isSupported) {
+                    throw new UserException.HardwareFeatureException("The Rust PairHMM library of gatk-rs-native could not be loaded on this platform.");
+                }
+                break;
             default:
                 throw new UserException.HardwareFeatureException("Unknown PairHMM implementation.");
         }
