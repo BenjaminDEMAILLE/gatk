@@ -1,5 +1,6 @@
 package org.broadinstitute.hellbender.tools.spark.pipelines.metrics;
 
+import org.broadinstitute.barclay.argparser.CommandLineException;
 import org.broadinstitute.hellbender.CommandLineProgramTest;
 import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.testutils.ArgumentsBuilder;
@@ -107,5 +108,12 @@ public final class CollectBaseDistributionByCycleSparkIntegrationTest extends Co
     public void testGetRScriptResource() {
         // Make sure the RScript resource can be resolved
         Assert.assertNotNull(CollectBaseDistributionByCycleSpark.getBaseDistributionByCycleRScriptResource());
+    }
+
+    @Test(expectedExceptions = CommandLineException.MissingArgument.class)
+    public void testInputIsRequired() {
+        final ArgumentsBuilder args = new ArgumentsBuilder();
+        args.addOutput(createTempFile("out", ".txt"));
+        runCommandLine(args.getArgsArray());
     }
 }

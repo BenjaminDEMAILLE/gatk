@@ -67,6 +67,9 @@ public final class MeanQualityByCycleSpark extends GATKSparkTool {
     public boolean pfReadsOnly = false;
 
     @Override
+    public boolean requiresReads() { return true; }
+
+    @Override
     public List<ReadFilter> getDefaultReadFilters() {
         return Collections.singletonList(ReadFilterLibrary.ALLOW_ALL_READS);
     }

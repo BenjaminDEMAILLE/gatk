@@ -1,6 +1,7 @@
 package org.broadinstitute.hellbender.tools.spark.pipelines.metrics;
 
 import htsjdk.samtools.metrics.MetricsFile;
+import org.broadinstitute.barclay.argparser.CommandLineException;
 import org.broadinstitute.hellbender.CommandLineProgramTest;
 import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
 import org.broadinstitute.hellbender.exceptions.UserException;
@@ -200,4 +201,10 @@ public final class MeanQualityByCycleSparkIntegrationTest extends CommandLinePro
         Assert.assertNotNull(MeanQualityByCycleSpark.getMeanQualityByCycleRScriptResource());
     }
 
+    @Test(expectedExceptions = CommandLineException.MissingArgument.class)
+    public void testInputIsRequired() {
+        final ArgumentsBuilder args = new ArgumentsBuilder();
+        args.addOutput(createTempFile("out", ".txt"));
+        runCommandLine(args.getArgsArray());
+    }
 }

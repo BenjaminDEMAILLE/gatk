@@ -92,6 +92,9 @@ public final class CollectBaseDistributionByCycleSpark extends GATKSparkTool {
     public boolean pfReadsOnly = false;
 
     @Override
+    public boolean requiresReads() { return true; }
+
+    @Override
     public List<ReadFilter> getDefaultReadFilters() {
         return Arrays.asList(ReadFilterLibrary.ALLOW_ALL_READS);
     }
