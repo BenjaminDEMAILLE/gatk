@@ -15,9 +15,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 public class GatherPileupSummariesIntegrationTest extends CommandLineProgramTest {
@@ -76,6 +77,33 @@ public class GatherPileupSummariesIntegrationTest extends CommandLineProgramTest
         Assert.assertTrue(IntStream.range(0, scanned.size()-1).allMatch(i ->
                 contigsOrdered.indexOf(scanned.get(i).getContig()) < contigsOrdered.indexOf(scanned.get(i+1).getContig()) ||
                         (contigsOrdered.indexOf(scanned.get(i).getContig()) == contigsOrdered.indexOf(scanned.get(i+1).getContig()) && scanned.get(i).getStart() <= scanned.get(i+1).getStart())));
+    }
+
+    @Test
+    public void testGatherOrdersScattersAndSkipsEmptyOnes() {
+        // two scatters, given out of order, and an empty scatter
+        final File emptyScatter = createTempFile("pileupSummary", ".tsv");
+        PileupSummary.writeToFile("sample1", Collections.emptyList(), emptyScatter);
+        final File firstScatter = createTempFile("pileupSummary", ".tsv");
+        PileupSummary.writeToFile("sample1", Arrays.asList(
+                new PileupSummary("1", 100, 10, 5, 1, 0.3),
+                new PileupSummary("1", 200, 0, 0, 0, 0.1)), firstScatter);
+        final File secondScatter = createTempFile("pileupSummary", ".tsv");
+        PileupSummary.writeToFile("sample1", Arrays.asList(new PileupSummary("14", 50, 7, 8, 0, 0.5)), secondScatter);
+
+        final File combinedPileupSummary = createTempFile("combined", ".tsv");
+        final ArgumentsBuilder args = new ArgumentsBuilder()
+                .add(StandardArgumentDefinitions.SEQUENCE_DICTIONARY_NAME, FULL_HG19_DICT)
+                .add(StandardArgumentDefinitions.INPUT_SHORT_NAME, secondScatter.getAbsolutePath())
+                .add(StandardArgumentDefinitions.INPUT_SHORT_NAME, emptyScatter.getAbsolutePath())
+                .add(StandardArgumentDefinitions.INPUT_SHORT_NAME, firstScatter.getAbsolutePath())
+                .add(StandardArgumentDefinitions.OUTPUT_SHORT_NAME, combinedPileupSummary.getAbsolutePath());
+        runCommandLine(args.getArgsList(), GatherPileupSummaries.class.getSimpleName());
+
+        final ImmutablePair<String, List<PileupSummary>> combined = PileupSummary.readFromFile(combinedPileupSummary);
+        Assert.assertEquals(combined.getLeft(), "sample1");
+        Assert.assertEquals(combined.getRight().stream().map(site -> site.getContig() + ":" + site.getStart()).collect(Collectors.toList()),
+                Arrays.asList("1:100", "1:200", "14:50"));
     }
 
     @Test

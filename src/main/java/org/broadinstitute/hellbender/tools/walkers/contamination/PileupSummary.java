@@ -19,6 +19,8 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -104,12 +106,12 @@ public class PileupSummary implements Locatable {
     }
 
     // Takes a list of PileupSummaryTable files and write them all in one output file in order
-    public static void writeToFile(final List<File> inputFiles, final File output) {
+    public static void writeToFile(final List<Path> inputFiles, final File output) {
         boolean headerWritten = false;
         String sample = "";
         try ( PileupSummaryTableWriter writer = new PileupSummaryTableWriter(output.toPath()) ) {
-            for (final File inputFile : inputFiles){
-                try ( PileupSummaryTableReader reader = new PileupSummaryTableReader(inputFile.toPath())){
+            for (final Path inputFile : inputFiles){
+                try ( PileupSummaryTableReader reader = new PileupSummaryTableReader(inputFile)){
                     if (! headerWritten){
                         sample = reader.getMetadata().get(TableUtils.SAMPLE_METADATA_TAG);
                         writer.writeMetadata(TableUtils.SAMPLE_METADATA_TAG, sample);
@@ -135,9 +137,23 @@ public class PileupSummary implements Locatable {
     }
 
     public static ImmutablePair<String, List<PileupSummary>> readFromFile(final File tableFile) {
+        return readFromFile(tableFile, site -> true);
+    }
+
+    // read only the sites that pass the filter, without keeping the others in memory
+    public static ImmutablePair<String, List<PileupSummary>> readFromFile(final File tableFile, final Predicate<PileupSummary> filter) {
         try( PileupSummaryTableReader reader = new PileupSummaryTableReader(IOUtils.fileToPath(tableFile)) ) {
-            final List<PileupSummary> pileupSummaries = reader.toList();
+            final List<PileupSummary> pileupSummaries = reader.stream().filter(filter).collect(Collectors.toList());
             return ImmutablePair.of(reader.getMetadata().get(TableUtils.SAMPLE_METADATA_TAG), pileupSummaries);
+        } catch (IOException e){
+            throw new UserException(String.format("Encountered an IO exception while reading from %s.", tableFile));
+        }
+    }
+
+    // the first site of a table, if it has any, without reading the others
+    public static Optional<PileupSummary> readFirstSite(final Path tableFile) {
+        try( PileupSummaryTableReader reader = new PileupSummaryTableReader(tableFile) ) {
+            return reader.stream().findFirst();
         } catch (IOException e){
             throw new UserException(String.format("Encountered an IO exception while reading from %s.", tableFile));
         }
@@ -197,6 +213,7 @@ public class PileupSummary implements Locatable {
             final int otherAltCount = dataLine.getInt(PileupSummaryTableColumn.OTHER_ALT_COUNT);
             final double alleleFrequency = dataLine.getDouble(PileupSummaryTableColumn.ALT_ALLELE_FREQUENCY);
 
+            // other columns, such as the ref_base and alt_base that some earlier versions wrote, are ignored
             return new PileupSummary(contig, position, refCount, altCount, otherAltCount, alleleFrequency);
         }
     }

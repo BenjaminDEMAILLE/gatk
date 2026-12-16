@@ -4,6 +4,9 @@ import com.google.common.collect.ImmutableSet;
 import htsjdk.variant.variantcontext.Allele;
 import htsjdk.variant.variantcontext.Genotype;
 import htsjdk.variant.variantcontext.VariantContext;
+import htsjdk.variant.variantcontext.VariantContextBuilder;
+import htsjdk.variant.variantcontext.writer.Options;
+import htsjdk.variant.variantcontext.writer.VariantContextWriter;
 import htsjdk.variant.vcf.VCFConstants;
 import htsjdk.variant.vcf.VCFHeader;
 import org.apache.commons.collections4.SetUtils;
@@ -14,10 +17,15 @@ import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
 import org.broadinstitute.hellbender.cmdline.argumentcollections.IntervalArgumentCollection;
 import org.broadinstitute.hellbender.engine.FeatureDataSource;
 import org.broadinstitute.hellbender.engine.spark.AssemblyRegionArgumentCollection;
+import org.broadinstitute.hellbender.engine.spark.Mutect2AssemblyRegionArgumentCollection;
+import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.testutils.ArgumentsBuilder;
 import org.broadinstitute.hellbender.testutils.VariantContextTestUtils;
 import org.broadinstitute.hellbender.tools.walkers.annotator.AnnotationUtils;
+import org.broadinstitute.hellbender.tools.walkers.contamination.GetPileupSummaries;
+import org.broadinstitute.hellbender.tools.walkers.contamination.PileupSummary;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyBasedCallerArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCaller;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.PileupDetectionArgumentCollection;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReadThreadingAssemblerArgumentCollection;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceMode;
@@ -30,7 +38,9 @@ import org.broadinstitute.hellbender.tools.walkers.validation.Concordance;
 import org.broadinstitute.hellbender.tools.walkers.validation.ConcordanceSummaryRecord;
 import org.broadinstitute.hellbender.tools.walkers.variantutils.ValidateVariants;
 import org.broadinstitute.hellbender.utils.*;
+import org.broadinstitute.hellbender.utils.activityprofile.ActivityProfile;
 import org.broadinstitute.hellbender.utils.variant.GATKVCFConstants;
+import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
 import org.broadinstitute.hellbender.utils.variant.VariantContextGetters;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
@@ -42,6 +52,7 @@ import java.nio.file.Files;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Created by davidben on 9/1/16.
@@ -259,6 +270,101 @@ public class Mutect2IntegrationTest extends CommandLineProgramTest {
         Assert.assertEquals(numVariants, 0);
     }
 
+    // Mutect2 supplies its own assembly region arguments, whose default activity profile is MUTECT2
+    @Test
+    public void testDefaultActivityProfile() {
+        Assert.assertEquals(new Mutect2().assemblyRegionArgs.activityProfileType, ActivityProfile.ProfileType.MUTECT2);
+        Assert.assertEquals(new HaplotypeCaller().assemblyRegionArgs.activityProfileType, ActivityProfile.ProfileType.BAND_PASS);
+    }
+
+    // With the band-pass activity profile, as in mitochondria mode, panel of normals sites and, unless we genotype germline
+    // sites, germline sites are not active, as was the case before the Mutect2 activity profile
+    @Test
+    public void testBandPassActivityProfile() {
+        final Function<ArgumentsBuilder, ArgumentsBuilder> bandPass =
+                args -> args.add(AssemblyRegionArgumentCollection.ACTIVITY_PROFILE_TYPE_LONG_NAME, ActivityProfile.ProfileType.BAND_PASS);
+
+        // panel of normals sites: as in testPon, make a pon from a tumor and call the same tumor with it
+        Utils.resetRandomGenerator();
+        final File ponVcf = createTempFile("pon", ".vcf");
+        final File callsWithPon = createTempFile("calls-with-pon", ".vcf");
+        runMutect2(DREAM_1_TUMOR, DREAM_1_NORMAL, ponVcf, CHROMOSOME_20, b37Reference, Optional.empty(), bandPass);
+        runMutect2(DREAM_1_TUMOR, DREAM_1_NORMAL, callsWithPon, CHROMOSOME_20, b37Reference, Optional.empty(), bandPass,
+                args -> args.add(M2ArgumentCollection.PANEL_OF_NORMALS_LONG_NAME, ponVcf));
+        final long ponSites = VariantContextTestUtils.streamVcf(ponVcf).count();
+        Assert.assertTrue(ponSites > 10, "too few pon sites for a meaningful test");
+        Assert.assertTrue(VariantContextTestUtils.streamVcf(callsWithPon).count() < ponSites / 2, "most pon sites were called");
+
+        // germline sites: tumor-only calls with the germline resource on NA12878, which is not a tumor
+        final File callsWithoutGermline = createTempFile("calls-without-germline", ".vcf");
+        final File callsWithGermline = createTempFile("calls-with-germline", ".vcf");
+        runMutect2(new File(NA12878_20_21_WGS_bam), callsWithoutGermline, "20:10000000-10010000", b37Reference, Optional.of(GNOMAD), bandPass);
+        runMutect2(new File(NA12878_20_21_WGS_bam), callsWithGermline, "20:10000000-10010000", b37Reference, Optional.of(GNOMAD), bandPass,
+                args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME));
+        Assert.assertTrue(VariantContextTestUtils.streamVcf(callsWithoutGermline).count() < VariantContextTestUtils.streamVcf(callsWithGermline).count() / 2,
+                "most germline sites were called without genotyping germline sites");
+    }
+
+    // Generating Permutect training data implies genotyping germline sites, and the germline fraction controls how many
+    // clusters of germline variants without nearby somatic variants are genotyped
+    @Test
+    public void testPermutectTrainingGermlineFraction() {
+        final List<Long> callCounts = new ArrayList<>();
+        for (final double germlineFraction : new double[] {0.0, 1.0}) {
+            Utils.resetRandomGenerator();
+            final File unfilteredVcf = createTempFile("unfiltered", ".vcf");
+            final File dataset = createTempFile("dataset", ".txt");
+            runMutect2(DREAM_4_TUMOR, DREAM_4_NORMAL, unfilteredVcf, "20:1-10000000", b37Reference, Optional.empty(),
+                    args -> args.add(M2ArgumentCollection.PERMUTECT_TRAINING_DATASET_LONG_NAME, dataset)
+                            .add(Mutect2AssemblyRegionArgumentCollection.GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME, germlineFraction));
+            callCounts.add(VariantContextTestUtils.streamVcf(unfilteredVcf).count());
+        }
+        Assert.assertTrue(callCounts.get(0) < callCounts.get(1), "germline fraction had no effect: " + callCounts);
+    }
+
+    // Generating Permutect training data implies genotyping panel of normals sites, which supply examples of artifacts
+    @Test
+    public void testPermutectTrainingIncludesPonSites() {
+        Utils.resetRandomGenerator();
+        final File ponVcf = createTempFile("pon", ".vcf");
+        final File callsWithPon = createTempFile("calls-with-pon", ".vcf");
+        final File dataset = createTempFile("dataset", ".txt");
+        runMutect2(DREAM_1_TUMOR, DREAM_1_NORMAL, ponVcf, CHROMOSOME_20, b37Reference, Optional.empty());
+        runMutect2(DREAM_1_TUMOR, DREAM_1_NORMAL, callsWithPon, CHROMOSOME_20, b37Reference, Optional.empty(),
+                args -> args.add(M2ArgumentCollection.PANEL_OF_NORMALS_LONG_NAME, ponVcf)
+                        .add(M2ArgumentCollection.PERMUTECT_TRAINING_DATASET_LONG_NAME, dataset));
+
+        final Set<Integer> ponStarts = VariantContextTestUtils.streamVcf(ponVcf).map(VariantContext::getStart).collect(Collectors.toSet());
+        final long ponSitesCalled = VariantContextTestUtils.streamVcf(callsWithPon).filter(vc -> ponStarts.contains(vc.getStart())).count();
+        Assert.assertTrue(ponStarts.size() > 10, "too few pon sites for a meaningful test");
+        Assert.assertTrue(ponSitesCalled > ponStarts.size() / 2, "most pon sites were not called");
+    }
+
+    // Panel of normals sites that also look germline are genotyped when generating Permutect training data, even when the
+    // germline fraction discards every germline-only cluster, because they supply examples of artifacts
+    @Test
+    public void testPermutectTrainingIncludesGermlinePonSites() {
+        Utils.resetRandomGenerator();
+        final File tumor = new File(NA12878_20_21_WGS_bam);
+        final String interval = "20:10000000-10100000";
+        final File ponVcf = createTempFile("pon", ".vcf");
+        final File calls = createTempFile("calls", ".vcf");
+        final File dataset = createTempFile("dataset", ".txt");
+
+        // NA12878 is not a tumor, so its tumor-only calls are germline variants, most of which the germline resource identifies as such
+        runMutect2(tumor, ponVcf, interval, b37Reference, Optional.of(GNOMAD),
+                args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME));
+        runMutect2(tumor, calls, interval, b37Reference, Optional.of(GNOMAD),
+                args -> args.add(M2ArgumentCollection.PANEL_OF_NORMALS_LONG_NAME, ponVcf)
+                        .add(M2ArgumentCollection.PERMUTECT_TRAINING_DATASET_LONG_NAME, dataset)
+                        .add(Mutect2AssemblyRegionArgumentCollection.GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME, 0.0));
+
+        final Set<Integer> ponStarts = VariantContextTestUtils.streamVcf(ponVcf).map(VariantContext::getStart).collect(Collectors.toSet());
+        final long ponSitesCalled = VariantContextTestUtils.streamVcf(calls).filter(vc -> ponStarts.contains(vc.getStart())).count();
+        Assert.assertTrue(ponStarts.size() > 10, "too few pon sites for a meaningful test");
+        Assert.assertTrue(ponSitesCalled > ponStarts.size() / 2, "most pon sites were not called: " + ponSitesCalled + " of " + ponStarts.size());
+    }
+
     // run tumor-normal mode using the original DREAM synthetic sample 1 tumor and normal restricted to
     // 1/3 of our dbSNP interval, in which there is only one true positive.
     // we want to see that the number of false positives is small
@@ -303,6 +409,51 @@ public class Mutect2IntegrationTest extends CommandLineProgramTest {
         Assert.assertTrue(numVariantsPassingFilters < 2);
     }
 
+    // Without downsampling or clipping, Mutect2 keeps every read that passes the filters of GetPileupSummaries, so its
+    // pileup summaries are exactly those of GetPileupSummaries run on the tumor and normal separately
+    @Test
+    public void testPileupSummariesMatchGetPileupSummaries() throws IOException {
+        // unlike the other DREAM bams, these cover hundreds of the gnomAD sites in this interval
+        final File tumor = new File(DREAM_BAMS_DIR, "tumor.bam");
+        final File normal = new File(DREAM_BAMS_DIR, "normal.bam");
+        final String interval = "20:10000000-10100000";
+        final File unfilteredVcf = createTempFile("unfiltered", ".vcf");
+        final File tumorPileups = createTempFile("tumor-pileups", ".table");
+        final File normalPileups = createTempFile("normal-pileups", ".table");
+
+        runMutect2(tumor, normal, unfilteredVcf, interval, b37Reference, Optional.empty(),
+                args -> args.add(M2ArgumentCollection.COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME, GNOMAD)
+                        .add(M2ArgumentCollection.TUMOR_PILEUP_SUMMARIES_LONG_NAME, tumorPileups)
+                        .add(M2ArgumentCollection.NORMAL_PILEUP_SUMMARIES_LONG_NAME, normalPileups)
+                        .add(M2ArgumentCollection.PILEUP_SUMMARIES_MAX_POPULATION_AF_LONG_NAME, 0.9)
+                        .add(AssemblyRegionArgumentCollection.MAX_STARTS_LONG_NAME, 0)
+                        .addFlag(M2ArgumentCollection.IGNORE_ITR_ARTIFACTS_LONG_NAME));
+
+        for (final Pair<File, File> bamAndPileups : List.of(Pair.of(tumor, tumorPileups), Pair.of(normal, normalPileups))) {
+            final File expectedPileups = createTempFile("expected-pileups", ".table");
+            final ArgumentsBuilder args = new ArgumentsBuilder()
+                    .addInput(bamAndPileups.getLeft())
+                    .addVCF(GNOMAD)
+                    .addIntervals(GNOMAD)
+                    .addInterval(interval)
+                    .add(IntervalArgumentCollection.INTERVAL_SET_RULE_LONG_NAME, IntervalSetRule.INTERSECTION)
+                    .add(GetPileupSummaries.MAX_SITE_AF_SHORT_NAME, 0.9)
+                    .addOutput(expectedPileups);
+            runCommandLine(args, GetPileupSummaries.class.getSimpleName());
+
+            // so that the test doesn't pass trivially
+            Assert.assertTrue(PileupSummary.readFromFile(expectedPileups).getRight().size() > 100);
+            Assert.assertEquals(Files.readAllLines(bamAndPileups.getRight().toPath()), Files.readAllLines(expectedPileups.toPath()));
+        }
+    }
+
+    @Test(expectedExceptions = UserException.BadInput.class)
+    public void testNormalPileupSummariesRequireNormal() {
+        runMutect2(DREAM_1_TUMOR, createTempFile("unfiltered", ".vcf"), "20:10000000-10010000", b37Reference, Optional.empty(),
+                args -> args.add(M2ArgumentCollection.COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME, GNOMAD)
+                        .add(M2ArgumentCollection.NORMAL_PILEUP_SUMMARIES_LONG_NAME, createTempFile("normal-pileups", ".table")));
+    }
+
     @Test
     public void testPermutectDataset() {
         Utils.resetRandomGenerator();
@@ -315,6 +466,69 @@ public class Mutect2IntegrationTest extends CommandLineProgramTest {
                    args -> args.addFlag(ReadThreadingAssemblerArgumentCollection.LINKED_DE_BRUIJN_GRAPH_LONG_NAME),
                    args -> args.add(M2ArgumentCollection.PERMUTECT_TRAINING_DATASET_LONG_NAME, trainingDataset),
                     args -> args.add(M2ArgumentCollection.PERMUTECT_TEST_DATASET_LONG_NAME, testDataset));
+    }
+
+    // A truth VCF may represent a multi-nucleotide variant (MNV) as separate SNVs, and the Permutect test dataset must still
+    // label an MNV call that matches them a true variant.  Here the truth is Mutect2's own calls with each MNV split into
+    // SNVs, so every datum is a true variant.
+    @Test
+    public void testPermutectTestDatasetMatchesMnvsToSplitTruth() throws IOException {
+        final File tumor = new File(NA12878_20_21_WGS_bam);
+        // this interval contains the MNVs 20:10102247 GT->AC, 20:10102530 CA->TG and 20:10103849 TG->CA
+        final String interval = "20:10100000-10105000";
+        // NA12878 is not a tumor, so we genotype germline sites in order to call its germline MNVs
+        final Function<ArgumentsBuilder, ArgumentsBuilder> genotypeGermlineSites = args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME);
+
+        Utils.resetRandomGenerator();
+        final File calls = createTempFile("calls", ".vcf");
+        runMutect2(tumor, calls, interval, b37Reference, Optional.of(GNOMAD), genotypeGermlineSites);
+
+        final Pair<VCFHeader, List<VariantContext>> headerAndCalls = VariantContextTestUtils.readEntireVCFIntoMemory(calls.getAbsolutePath());
+        final List<VariantContext> splitCalls = headerAndCalls.getRight().stream()
+                .flatMap(vc -> vc.getAlternateAlleles().stream().flatMap(alt -> splitIntoSnvsIfMnv(vc, alt).stream()))
+                .sorted(Comparator.comparingInt(VariantContext::getStart))
+                .toList();
+        final VCFHeader truthHeader = new VCFHeader();
+        truthHeader.setSequenceDictionary(headerAndCalls.getLeft().getSequenceDictionary());
+        final File truth = createTempFile("truth", ".vcf");
+        try (final VariantContextWriter writer = GATKVariantContextUtils.createVCFWriter(truth.toPath(),
+                truthHeader.getSequenceDictionary(), false, Options.INDEX_ON_THE_FLY)) {
+            writer.writeHeader(truthHeader);
+            splitCalls.forEach(writer::add);
+        }
+
+        Utils.resetRandomGenerator();
+        final File testDataset = createTempFile("test", ".data");
+        runMutect2(tumor, createTempFile("calls-again", ".vcf"), interval, b37Reference, Optional.of(GNOMAD), genotypeGermlineSites,
+                args -> args.add(M2ArgumentCollection.PERMUTECT_TEST_DATASET_LONG_NAME, testDataset)
+                        .add(M2ArgumentCollection.PERMUTECT_TEST_TRUTH_LONG_NAME, truth));
+
+        // each datum begins with a line for its label, followed by a line contig:position,ref->alt
+        final List<String> lines = Files.readAllLines(testDataset.toPath());
+        final List<Integer> labelLines = IntStream.range(0, lines.size())
+                .filter(n -> Set.of("ARTIFACT", "VARIANT", "UNLABELED").contains(lines.get(n))).boxed().toList();
+        Assert.assertFalse(labelLines.isEmpty());
+        labelLines.forEach(n -> Assert.assertEquals(lines.get(n), "VARIANT", lines.get(n + 1)));
+
+        final List<String> mnvs = labelLines.stream().map(n -> lines.get(n + 1)).filter(variant -> {
+            final String[] alleles = variant.split(",")[1].split("->");
+            return alleles[0].length() == alleles[1].length() &&
+                    IntStream.range(0, alleles[0].length()).filter(n -> alleles[0].charAt(n) != alleles[1].charAt(n)).count() > 1;
+        }).toList();
+        Assert.assertEquals(mnvs.size(), 3, "the interval's MNVs: " + mnvs);
+    }
+
+    // a biallelic record for an alt allele of a variant, or if the allele is an MNV, an SNV for each substituted base
+    private static List<VariantContext> splitIntoSnvsIfMnv(final VariantContext vc, final Allele alt) {
+        final byte[] refBases = vc.getReference().getBases();
+        final byte[] altBases = alt.getBases();
+        final List<Integer> substitutedOffsets = refBases.length != altBases.length ? List.of() :
+                IntStream.range(0, refBases.length).filter(n -> refBases[n] != altBases[n]).boxed().toList();
+        if (substitutedOffsets.size() < 2) {
+            return List.of(new VariantContextBuilder("truth", vc.getContig(), vc.getStart(), vc.getEnd(), List.of(vc.getReference(), alt)).make());
+        }
+        return substitutedOffsets.stream().map(n -> new VariantContextBuilder("truth", vc.getContig(), vc.getStart() + n, vc.getStart() + n,
+                List.of(Allele.create(refBases[n], true), Allele.create(altBases[n], false))).make()).toList();
     }
 
     // make sure we can call tumor alts when the normal has a different alt at the same site
@@ -448,11 +662,14 @@ public class Mutect2IntegrationTest extends CommandLineProgramTest {
 
         final SimpleInterval interval = new SimpleInterval("20", start, start + 25000);
 
+        // NA12878 is not a tumor, so we genotype germline sites in order to call its germline indels
         final File calls1 = createTempFile("unfiltered", ".vcf");
-        runMutect2(tumor, calls1, interval.toString(), b37Reference, Optional.of(GNOMAD));
+        runMutect2(tumor, calls1, interval.toString(), b37Reference, Optional.of(GNOMAD),
+                args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME));
 
         final File calls2 = createTempFile("unfiltered", ".vcf");
         runMutect2(tumor, calls2, interval.toString(), b37Reference, Optional.of(GNOMAD),
+                args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME),
                 args -> args.addFlag(AssemblyBasedCallerArgumentCollection.DONT_USE_SOFT_CLIPPED_BASES_LONG_NAME));
 
         final List<VariantContext> indelsWithSoftClips = VariantContextTestUtils.streamVcf(calls1).filter(VariantContext::isIndel).collect(Collectors.toList());
@@ -522,11 +739,29 @@ public class Mutect2IntegrationTest extends CommandLineProgramTest {
         Assert.assertEquals(startToAFArray.get(position3), new double[] {0.1}, 1e-8);
     }
 
+    // In tumor-only mode, SNVs matching common alleles in the germline resource are germline, and therefore not active
+    // unless they are near somatic variants or we genotype germline sites.  With the germline resource of
+    // testUnparsimoniousGermlineResource, which calls 20:1366255 G->A and 20:1401389 G->C when genotyping germline sites,
+    // these SNVs are not called otherwise.  Note that the resource represents them as GT -> AT and GT -> CA.
+    @Test
+    public void testTumorOnlyGermlineSnvsAreInactive() {
+        final File unfilteredVcf = createTempFile("unfiltered", ".vcf");
+        final List<Integer> positions = List.of(1366255, 1401389);
+        final List<String> intervals = positions.stream().map(position -> "20:" + (position - 1000) + "-" + (position + 1000)).toList();
+        runMutect2(DREAM_4_TUMOR, unfilteredVcf, intervals.get(0), b37Reference, Optional.of(UNPARSIMONIOUS_GNOMAD_SNIPPET),
+                args -> args.addInterval(intervals.get(1)));
+
+        final Set<Integer> calledPositions = VariantContextTestUtils.streamVcf(unfilteredVcf).map(VariantContext::getStart).collect(Collectors.toSet());
+        positions.forEach(position -> Assert.assertFalse(calledPositions.contains(position), "germline SNV at " + position + " was called"));
+    }
+
     @Test
     public void testContaminationFilter() {
         Utils.resetRandomGenerator();
         final File unfilteredVcf = createTempFile("unfiltered", ".vcf");
-        runMutect2(new File(NA12878_20_21_WGS_bam), unfilteredVcf, "20:10000000-20010000", b37Reference, Optional.of(GNOMAD));
+        // NA12878 is not a tumor, so we genotype germline sites in order to call its germline variants and subject them to filtering
+        runMutect2(new File(NA12878_20_21_WGS_bam), unfilteredVcf, "20:10000000-20010000", b37Reference, Optional.of(GNOMAD),
+                args -> args.addFlag(M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME));
 
         final Map<Integer, Set<VariantContext>> filteredVariants = Arrays.stream(new int[] {0, 5, 10}).boxed().collect(Collectors.toMap(pct -> pct, pct -> {
             final File filteredVcf = createTempFile("filtered-" + pct, ".vcf");

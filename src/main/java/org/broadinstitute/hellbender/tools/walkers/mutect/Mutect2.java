@@ -2,6 +2,7 @@ package org.broadinstitute.hellbender.tools.walkers.mutect;
 
 import htsjdk.samtools.SAMSequenceDictionary;
 import htsjdk.variant.variantcontext.writer.VariantContextWriter;
+import htsjdk.variant.vcf.VCFHeader;
 import org.broadinstitute.barclay.argparser.Argument;
 import org.broadinstitute.barclay.argparser.ArgumentCollection;
 import org.broadinstitute.barclay.argparser.CommandLineException;
@@ -13,11 +14,15 @@ import org.broadinstitute.hellbender.cmdline.programgroups.ShortVariantDiscovery
 import org.broadinstitute.hellbender.engine.*;
 import org.broadinstitute.hellbender.engine.filters.MappingQualityReadFilter;
 import org.broadinstitute.hellbender.engine.filters.ReadFilter;
+import org.broadinstitute.hellbender.engine.spark.AssemblyRegionArgumentCollection;
+import org.broadinstitute.hellbender.engine.spark.Mutect2AssemblyRegionArgumentCollection;
 import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.tools.walkers.annotator.*;
+import org.broadinstitute.hellbender.tools.walkers.contamination.PileupSummaryCollector;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerArgumentCollection;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceMode;
 import org.broadinstitute.hellbender.transformers.ReadTransformer;
+import org.broadinstitute.hellbender.utils.activityprofile.ActivityProfile;
 import org.broadinstitute.hellbender.utils.downsampling.MutectDownsampler;
 import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsampler;
 import org.broadinstitute.hellbender.cmdline.ModeArgumentUtils;
@@ -221,6 +226,18 @@ public final class Mutect2 extends AssemblyRegionWalker {
      public static final String MUTECT_STATS_SHORT_NAME = "stats";
      public static final String DEFAULT_STATS_EXTENSION = ".stats";
 
+    // the same object as assemblyRegionArgs, typed to give access to the arguments that only Mutect2 has
+    private final Mutect2AssemblyRegionArgumentCollection mutect2AssemblyRegionArgs;
+
+    public Mutect2() {
+        this(new Mutect2AssemblyRegionArgumentCollection());
+    }
+
+    private Mutect2(final Mutect2AssemblyRegionArgumentCollection assemblyRegionArgs) {
+        super(assemblyRegionArgs);
+        this.mutect2AssemblyRegionArgs = assemblyRegionArgs;
+    }
+
     @ArgumentCollection
     protected M2ArgumentCollection MTAC = new M2ArgumentCollection();
 
@@ -264,6 +281,10 @@ public final class Mutect2 extends AssemblyRegionWalker {
 
     @Override
     public void onTraversalStart() {
+        if (MTAC.commonVariantsForPileupSummaries != null) {
+            PileupSummaryCollector.validateHeader((VCFHeader) getHeaderForFeatures(MTAC.commonVariantsForPileupSummaries));
+        }
+
         VariantAnnotatorEngine annotatorEngine = new VariantAnnotatorEngine(makeVariantAnnotations(), null, Collections.emptyList(), false, false);
         m2Engine = new Mutect2Engine(MTAC, assemblyRegionArgs, createOutputBamIndex, createOutputBamMD5, getHeaderForReads(),
                 getBestAvailableSequenceDictionary(), referenceArguments.getReferenceSpecifier(), annotatorEngine);
@@ -325,6 +346,39 @@ public final class Mutect2 extends AssemblyRegionWalker {
                     MTAC.flowMode.getNameValuePairs(),
                     M2ArgumentCollection.FLOW_M2_MODE_LONG_NAME
                     );
+        }
+
+        // Permutect training data uses germline variants as examples of non-artifacts and panel of normals sites as examples
+        // of artifacts, so generating it always implies genotyping both
+        if (MTAC.permutectTrainingDataset != null && !(MTAC.genotypeGermlineSites && MTAC.genotypePonSites)) {
+            logger.info("--" + M2ArgumentCollection.PERMUTECT_TRAINING_DATASET_LONG_NAME + " implies --" + M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME +
+                    " and --" + M2ArgumentCollection.GENOTYPE_PON_SITES_LONG_NAME);
+            MTAC.genotypeGermlineSites = true;
+            MTAC.genotypePonSites = true;
+        }
+
+        // the activity profile keeps a fraction of germline-only clusters, but only when we genotype germline sites
+        if (!MTAC.genotypeGermlineSites) {
+            if (mutect2AssemblyRegionArgs.genotypeGermlineSitesFraction != Mutect2AssemblyRegionArgumentCollection.DEFAULT_GENOTYPE_GERMLINE_SITES_FRACTION) {
+                logger.warn("--" + Mutect2AssemblyRegionArgumentCollection.GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME + " has no effect without --" +
+                        M2ArgumentCollection.GENOTYPE_GERMLINE_SITES_LONG_NAME);
+            }
+            mutect2AssemblyRegionArgs.genotypeGermlineSitesFraction = 0.0;
+        } else if (mutect2AssemblyRegionArgs.genotypeGermlineSitesFraction != Mutect2AssemblyRegionArgumentCollection.DEFAULT_GENOTYPE_GERMLINE_SITES_FRACTION &&
+                assemblyRegionArgs.activityProfileType != ActivityProfile.ProfileType.MUTECT2) {
+            throw new CommandLineException.BadArgumentValue(Mutect2AssemblyRegionArgumentCollection.GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME,
+                    "requires --" + AssemblyRegionArgumentCollection.ACTIVITY_PROFILE_TYPE_LONG_NAME + " " + ActivityProfile.ProfileType.MUTECT2);
+        }
+
+        // pileup summaries need the common variants, which are for nothing else
+        final boolean pileupSummariesRequested = MTAC.tumorPileupSummaries != null || MTAC.normalPileupSummaries != null;
+        if (pileupSummariesRequested && MTAC.commonVariantsForPileupSummaries == null) {
+            throw new CommandLineException.MissingArgument(M2ArgumentCollection.COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME,
+                    "pileup summaries require common variants");
+        } else if (!pileupSummariesRequested && MTAC.commonVariantsForPileupSummaries != null) {
+            throw new CommandLineException.BadArgumentValue(M2ArgumentCollection.COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME,
+                    "the common variants are only used for pileup summaries, which require --" + M2ArgumentCollection.TUMOR_PILEUP_SUMMARIES_LONG_NAME +
+                            " or --" + M2ArgumentCollection.NORMAL_PILEUP_SUMMARIES_LONG_NAME);
         }
         return null;
     }

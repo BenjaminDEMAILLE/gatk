@@ -9,11 +9,14 @@ import org.broadinstitute.barclay.argparser.DeprecatedFeature;
 import org.broadinstitute.hellbender.cmdline.ReadFilterArgumentDefinitions;
 import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
 import org.broadinstitute.hellbender.engine.FeatureInput;
+import org.broadinstitute.hellbender.engine.spark.AssemblyRegionArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.contamination.GetPileupSummaries;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.FlowBasedAlignmentArgumentCollection;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.*;
 import org.broadinstitute.hellbender.tools.walkers.mutect.filtering.FilterMutectCalls;
 import org.broadinstitute.hellbender.tools.walkers.readorientation.CollectF1R2CountsArgumentCollection;
 import org.broadinstitute.hellbender.utils.MathUtils;
+import org.broadinstitute.hellbender.utils.activityprofile.ActivityProfile;
 
 import java.io.File;
 import java.io.Serializable;
@@ -30,10 +33,10 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     public static final String PANEL_OF_NORMALS_SHORT_NAME = "pon";
     public static final String GENOTYPE_PON_SITES_LONG_NAME = "genotype-pon-sites";
     public static final String GENOTYPE_GERMLINE_SITES_LONG_NAME = "genotype-germline-sites";
-    public static final String GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME = "genotype-germline-sites-fraction";
     public static final String GERMLINE_RESOURCE_LONG_NAME = "germline-resource";
     public static final String DEFAULT_AF_LONG_NAME = "af-of-alleles-not-in-resource";
     public static final String DEFAULT_AF_SHORT_NAME = "default-af";
+    public static final String ASSIGN_MNV_AF_FROM_GERMLINE_SNVS_LONG_NAME = "assign-mnv-af-from-germline-snvs";
     public static final String EMISSION_LOD_LONG_NAME = "tumor-lod-to-emit";
     public static final String EMISSION_LOG_SHORT_NAME = "emit-lod";
     public static final String INITIAL_TUMOR_LOG_10_ODDS_LONG_NAME = "initial-tumor-lod";
@@ -52,6 +55,12 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     public static final String PCR_INDEL_QUAL_LONG_NAME = "pcr-indel-qual";
     public static final String MULTIPLE_SUBSTITUTION_BASE_QUAL_CORRECTION = "base-qual-correction-factor";
     public static final String F1R2_TAR_GZ_NAME = "f1r2-tar-gz";
+    public static final String COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME = "common-variants-for-pileup-summaries";
+    public static final String TUMOR_PILEUP_SUMMARIES_LONG_NAME = "tumor-pileup-summaries";
+    public static final String NORMAL_PILEUP_SUMMARIES_LONG_NAME = "normal-pileup-summaries";
+    public static final String PILEUP_SUMMARIES_MIN_POPULATION_AF_LONG_NAME = "pileup-summaries-min-population-af";
+    public static final String PILEUP_SUMMARIES_MAX_POPULATION_AF_LONG_NAME = "pileup-summaries-max-population-af";
+    public static final String PILEUP_SUMMARIES_MIN_MAPPING_QUALITY_LONG_NAME = "pileup-summaries-min-mapping-quality";
 
     public static final double DEFAULT_AF_FOR_TUMOR_ONLY_CALLING = 5e-8;
     public static final double DEFAULT_AF_FOR_TUMOR_NORMAL_CALLING = 1e-6;
@@ -106,6 +115,30 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     @Argument(fullName = F1R2_TAR_GZ_NAME, doc = "If specified, collect F1R2 counts and output files into this tar.gz file", optional = true)
     public File f1r2TarGz;
 
+    /**
+     * Common germline variants, such as a subset of gnomAD, with population allele frequencies (AF) in the INFO field, at
+     * whose biallelic SNPs Mutect2 tabulates the pileup summaries of the tumor and the normal for CalculateContamination, as
+     * GetPileupSummaries does, while it calls variants.  The pileup summaries apply the read filters of GetPileupSummaries
+     * to the reads that Mutect2 keeps after its own filtering, downsampling and clipping.
+     */
+    @Argument(fullName = COMMON_VARIANTS_FOR_PILEUP_SUMMARIES_LONG_NAME, doc = "Common germline variants with population allele frequencies (AF), at which to tabulate pileup summaries", optional = true)
+    public FeatureInput<VariantContext> commonVariantsForPileupSummaries;
+
+    @Argument(fullName = TUMOR_PILEUP_SUMMARIES_LONG_NAME, doc = "If specified, write the pileup summaries of the tumor at the common variants to this table", optional = true)
+    public File tumorPileupSummaries;
+
+    @Argument(fullName = NORMAL_PILEUP_SUMMARIES_LONG_NAME, doc = "If specified, write the pileup summaries of the normal at the common variants to this table", optional = true)
+    public File normalPileupSummaries;
+
+    @Argument(fullName = PILEUP_SUMMARIES_MIN_POPULATION_AF_LONG_NAME, doc = "Minimum population allele frequency of the common variants in the pileup summaries", optional = true)
+    public double pileupSummariesMinPopulationAF = GetPileupSummaries.DEFAULT_MIN_POPULATION_AF;
+
+    @Argument(fullName = PILEUP_SUMMARIES_MAX_POPULATION_AF_LONG_NAME, doc = "Maximum population allele frequency of the common variants in the pileup summaries", optional = true)
+    public double pileupSummariesMaxPopulationAF = GetPileupSummaries.DEFAULT_MAX_POPULATION_AF;
+
+    @Argument(fullName = PILEUP_SUMMARIES_MIN_MAPPING_QUALITY_LONG_NAME, doc = "Minimum mapping quality of reads in the pileup summaries", optional = true)
+    public int pileupSummariesMinMappingQuality = GetPileupSummaries.DEFAULT_MINIMUM_MAPPING_QUALITY;
+
     // As of GATK 4.1, any sample not specified as the normal is considered a tumor sample
     @DeprecatedFeature
     @Argument(fullName = TUMOR_SAMPLE_LONG_NAME, shortName = TUMOR_SAMPLE_SHORT_NAME, doc = "BAM sample name of tumor.  May be URL-encoded as output by GetSampleName with -encode argument.", optional = true)
@@ -127,6 +160,7 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     /**
      * Usually we exclude sites in the panel of normals from active region determination, which saves time.  Setting this to true
      * causes Mutect to produce a variant call at these sites.  This call will still be filtered, but it shows up in the vcf.
+     * This is always true when generating Permutect training data.
      */
     @Argument(fullName= GENOTYPE_PON_SITES_LONG_NAME, doc="Call sites in the PoN even though they will ultimately be filtered.", optional = true)
     public boolean genotypePonSites = false;
@@ -134,18 +168,10 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     /**
      * Usually we exclude germline sites from active region determination to save runtime.  Setting this to true
      * causes Mutect to produce a variant call at these sites.  This call will still be filtered, but it shows up in the vcf.
+     * This is always true when generating Permutect training data.
      */
     @Argument(fullName= GENOTYPE_GERMLINE_SITES_LONG_NAME, doc="Call all apparent germline site even though they will ultimately be filtered.", optional = true)
     public boolean genotypeGermlineSites = false;
-
-    /**
-     * For the purposes of learning some parameters in Permutect it may be useful to genotype *some* germline variants
-     * and emit them as Permutect tensors.  When --genotypeGermlineSites is true, etting this parameter to a value less
-     * than the default of 1.0 causes only some germline sites to be genotyped.  When --genotypeGermlineSites is false
-     * this argument has no effect and no germline sites are genotyped.
-     */
-    @Argument(fullName= GENOTYPE_GERMLINE_SITES_FRACTION_LONG_NAME, doc="Fraction of germline sites to be genotyped randomly.", optional = true)
-    public double genotypeGermlineSitesFraction = 1.0;
 
     /**
      * A resource, such as gnomAD, containing population allele frequencies of common and rare variants.
@@ -167,6 +193,19 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     }
 
     /**
+     * Germline resources often lack multi-nucleotide variants (MNVs) even when they contain the MNV's single-nucleotide
+     * variants (SNVs), in which case a common germline MNV would get the default population allele frequency of alleles
+     * not in the resource.  If this is true, an MNV not in the germline resource is assigned the allele frequency of its
+     * rarest SNV, since an MNV can be no more common than any of its SNVs, but only if every one of its SNVs is in the
+     * germline resource.  For example, an AC->GT MNV at chr2:1000 needs both an A->G SNV at chr2:1000 and a C->T SNV at
+     * chr2:1001.  If this is false, MNVs only get allele frequencies from exactly matching alleles in the germline resource.
+     */
+    @Advanced
+    @Argument(fullName = ASSIGN_MNV_AF_FROM_GERMLINE_SNVS_LONG_NAME, optional = true,
+            doc = "Assign an MNV not in the germline resource the allele frequency of its rarest SNV if all its SNVs are in the resource.")
+    public boolean assignMnvAfFromGermlineSnvs = true;
+
+    /**
      * Mitochondria mode changes default values for --tumor-lod-to-emit and --initial-tumor-lod to 0 to increase sensitivity.
      * --tumor-sample is also not explicitly required in mitochondria mode since a single sample bam is expected as input.
      * Mitochondria mode is also required in FilterMutectCalls if used here.
@@ -182,6 +221,7 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
                 DEFAULT_AF_LONG_NAME, String.valueOf(DEFAULT_AF_FOR_MITO_CALLING),
                 EMISSION_LOD_LONG_NAME, String.valueOf(DEFAULT_MITO_EMISSION_LOD),
                 INITIAL_TUMOR_LOG_10_ODDS_LONG_NAME, String.valueOf(DEFAULT_MITO_INITIAL_LOG_10_ODDS),
+                AssemblyRegionArgumentCollection.ACTIVITY_PROFILE_TYPE_LONG_NAME, ActivityProfile.ProfileType.BAND_PASS.name(),
                 ReadThreadingAssemblerArgumentCollection.RECOVER_ALL_DANGLING_BRANCHES_LONG_NAME, "true",
                 ReadThreadingAssemblerArgumentCollection.PRUNING_LOD_THRESHOLD_LONG_NAME, String.valueOf(DEFAULT_MITO_PRUNING_LOG_ODDS_THRESHOLD),
                 StandardArgumentDefinitions.ANNOTATION_LONG_NAME, "OriginalAlignment"
@@ -213,7 +253,9 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
     public File permutectTestDataset;
 
     /**
-     * Destination for Permutect data collection (training data)
+     * Destination for Permutect data collection (training data).  Generating training data implies
+     * --genotype-germline-sites and --genotype-pon-sites, since germline variants and panel of normals sites supply
+     * examples of non-artifacts and artifacts, respectively.
      */
     @Argument(fullName = PERMUTECT_TRAINING_DATASET_LONG_NAME, optional = true, doc="Destination for Permutect training data collection")
     public File permutectTrainingDataset;
@@ -305,7 +347,7 @@ public class M2ArgumentCollection extends AssemblyBasedCallerArgumentCollection 
      * In tumor-only mode, we discard variants with population allele frequencies greater than this threshold.
      */
     @Argument(fullName = MAX_POPULATION_AF_LONG_NAME, shortName = MAX_POPULATION_AF_SHORT_NAME, optional = true, doc = "Maximum population allele frequency in tumor-only mode.")
-    public double maxPopulationAlleleFrequency = 0.01;
+    public double maxPopulationAlleleFrequency = 0.001;
 
     /**
      * Downsample a pool of reads starting within a range of one or more bases.

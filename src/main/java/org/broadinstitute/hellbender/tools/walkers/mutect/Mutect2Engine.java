@@ -31,6 +31,8 @@ import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.tools.walkers.annotator.Annotation;
 import org.broadinstitute.hellbender.tools.walkers.annotator.StandardMutectAnnotation;
 import org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine;
+import org.broadinstitute.hellbender.tools.walkers.contamination.GetPileupSummaries;
+import org.broadinstitute.hellbender.tools.walkers.contamination.PileupSummaryCollector;
 import org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypeAssignmentMethod;
 import org.broadinstitute.hellbender.tools.walkers.genotyper.HomogeneousPloidyModel;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.*;
@@ -41,6 +43,7 @@ import org.broadinstitute.hellbender.tools.walkers.readorientation.F1R2CountsCol
 import org.broadinstitute.hellbender.transformers.PalindromeArtifactClipReadTransformer;
 import org.broadinstitute.hellbender.transformers.ReadTransformer;
 import org.broadinstitute.hellbender.utils.*;
+import org.broadinstitute.hellbender.utils.activityprofile.ActivityProfile;
 import org.broadinstitute.hellbender.utils.activityprofile.ActivityProfileState;
 import org.broadinstitute.hellbender.utils.fasta.CachingIndexedFastaSequenceFile;
 import org.broadinstitute.hellbender.utils.genotyper.AlleleLikelihoods;
@@ -110,6 +113,9 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
 
     private final boolean forceCallingAllelesPresent;
 
+    // only the Mutect2 activity profile distinguishes germline and panel of normals sites from somatic sites
+    private final boolean usesMutect2ActivityProfile;
+
     private CachingIndexedFastaSequenceFile referenceReader;
     private ReadThreadingAssembler assemblyEngine;
     private ReadLikelihoodCalculationEngine likelihoodCalculationEngine;
@@ -125,6 +131,8 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
     private final MutableLong callableSites = new MutableLong(0);
 
     private final Optional<F1R2CountsCollector> f1R2CountsCollector;
+
+    private final Optional<PileupSummaryCollector> pileupSummaryCollector;
 
     private PileupQualBuffer tumorPileupQualBuffer;
     private PileupQualBuffer normalPileupQualBuffer;
@@ -165,6 +173,7 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
         normalSamples.forEach(this::checkSampleInBamHeader);
 
         forceCallingAllelesPresent = MTAC.alleles != null;
+        usesMutect2ActivityProfile = assemblyRegionArgs.activityProfileType == ActivityProfile.ProfileType.MUTECT2;
 
         annotationEngine = Utils.nonNull(annotatorEngine);
         assemblyEngine = MTAC.createReadThreadingAssembler();
@@ -179,6 +188,7 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
                 MTAC.minAF, MTAC.refModelDelQual, !MTAC.overrideSoftclipFragmentCheck, isFlowBased);  //TODO: do something classier with the indel size arg
         final List<String> tumorSamples = ReadUtils.getSamplesFromHeader(header).stream().filter(this::isTumorSample).collect(Collectors.toList());
         f1R2CountsCollector = MTAC.f1r2TarGz == null ? Optional.empty() : Optional.of(new F1R2CountsCollector(MTAC.f1r2Args, header, MTAC.f1r2TarGz, tumorSamples));
+        pileupSummaryCollector = MTAC.commonVariantsForPileupSummaries == null ? Optional.empty() : Optional.of(makePileupSummaryCollector(tumorSamples));
         assembledEventMapVcfOutputWriter = Optional.ofNullable(MTAC.assemblerArgs.debugAssemblyVariantsOut != null ?
                 GATKVariantContextUtils.createVCFWriter(
                         new GATKPath(MTAC.assemblerArgs.debugAssemblyVariantsOut).toPath(),
@@ -189,6 +199,36 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
         assembledEventMapVariants = Optional.ofNullable(MTAC.assemblerArgs.debugAssemblyVariantsOut != null ?
                 new PriorityQueue<>(200, new VariantContextComparator(header.getSequenceDictionary())) : null);
         assembledEventMapVcfOutputWriter.ifPresent(writer -> {VCFHeader head = new VCFHeader(); head.getSequenceDictionary(); writer.writeHeader(head);});
+    }
+
+    /**
+     * The pileup summaries of the tumor and the normal at the common variants, as GetPileupSummaries would tabulate them with
+     * its read filters, applied to the reads that Mutect2 keeps.  Each table is of one sample, since CalculateContamination
+     * estimates the contamination of one tumor and genotypes one normal.
+     */
+    private PileupSummaryCollector makePileupSummaryCollector(final List<String> tumorSamples) {
+        final PileupSummaryCollector collector = new PileupSummaryCollector(MTAC.commonVariantsForPileupSummaries, MTAC.pileupSummariesMinPopulationAF,
+                MTAC.pileupSummariesMaxPopulationAF);
+        final ReadFilter readFilter = ReadFilter.fromList(GetPileupSummaries.makeDefaultReadFilters(MTAC.pileupSummariesMinMappingQuality), header);
+        if (MTAC.tumorPileupSummaries != null) {
+            final String tumorSample = getOnlySample(tumorSamples, "tumor");
+            collector.addTable(MTAC.tumorPileupSummaries, tumorSample,
+                    read -> tumorSample.equals(ReadUtils.getSampleName(read, header)) && readFilter.test(read));
+        }
+        if (MTAC.normalPileupSummaries != null) {
+            final String normalSample = getOnlySample(normalSamples, "normal");
+            collector.addTable(MTAC.normalPileupSummaries, normalSample,
+                    read -> normalSample.equals(ReadUtils.getSampleName(read, header)) && readFilter.test(read));
+        }
+        return collector;
+    }
+
+    private static String getOnlySample(final Collection<String> samples, final String sampleType) {
+        if (samples.size() != 1) {
+            throw new UserException.BadInput(String.format("Pileup summaries require exactly one %s sample, but there are %d: %s",
+                    sampleType, samples.size(), samples));
+        }
+        return samples.iterator().next();
     }
 
     //default M2 read filters.  Cheap ones come first in order to fail fast.
@@ -449,10 +489,12 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
             collector.writeHistograms();
             collector.closeAndArchiveFiles();
         });
+        pileupSummaryCollector.ifPresent(PileupSummaryCollector::validateAlleleFrequencies);
     }
 
     @Override
     public void close() {
+        pileupSummaryCollector.ifPresent(PileupSummaryCollector::close);
         likelihoodCalculationEngine.close();
         aligner.close();
         haplotypeBAMWriter.ifPresent(HaplotypeBAMWriter::close);
@@ -463,15 +505,18 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
 
     @Override
     public ActivityProfileState isActive(final AlignmentContext context, final ReferenceContext ref, final FeatureContext features) {
-        if ( forceCallingAllelesPresent && features.getValues(MTAC.alleles, ref).stream().anyMatch(vc -> MTAC.forceCallFiltered || vc.isNotFiltered())) {
-            return new ActivityProfileState(ref.getInterval(), 1.0);
-        }
+        // before any early return, so that the pileup summaries include force-called sites
+        pileupSummaryCollector.ifPresent(collector -> collector.process(context, features));
 
         final byte refBase = ref.getBase();
         final SimpleInterval refInterval = ref.getInterval();
 
+        if ( forceCallingAllelesPresent && features.getValues(MTAC.alleles, ref).stream().anyMatch(vc -> MTAC.forceCallFiltered || vc.isNotFiltered())) {
+            return new ActivityProfileState(refInterval, 1.0, ActivityProfileState.Type.SOMATIC, null);
+        }
+
         if( context == null || context.getBasePileup().isEmpty() ) {
-            return new ActivityProfileState(refInterval, 0.0);
+            return new ActivityProfileState(refInterval, 0.0, ActivityProfileState.Type.NONE, null);
         }
 
         final ReadPileup pileup = context.getBasePileup();
@@ -481,30 +526,62 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
         if (pileup.size() >= minCallableDepth) {
             callableSites.increment();
         }
-        final ReadPileup tumorPileup = pileup.makeFilteredPileup(pe -> isTumorSample(ReadUtils.getSampleName(pe.getRead(), header)));
+        final ReadPileup tumorPileup = pileup.getPileupForSamples(this::isTumorSample, header);
         f1R2CountsCollector.ifPresent(collector -> collector.process(tumorPileup, ref));
         tumorPileupQualBuffer.accumulateQuals(tumorPileup, refBase, MTAC.pcrSnvQual);
         final Pair<Integer, ByteArrayList> bestTumorAltAllele = tumorPileupQualBuffer.likeliestIndexAndQuals();
         final double tumorLogOdds = logLikelihoodRatio(tumorPileup.size() - bestTumorAltAllele.getRight().size(), bestTumorAltAllele.getRight());
 
         if (tumorLogOdds < MTAC.getInitialLogOdds()) {
-            return new ActivityProfileState(refInterval, 0.0);
-        } else if (MTAC.permutectTrainingDataset != null) {
-            return new ActivityProfileState(ref.getInterval(), 1.0);
+            return new ActivityProfileState(refInterval, 0.0, ActivityProfileState.Type.NONE, null);
         }
 
-        if (hasNormal() && !MTAC.genotypeGermlineSites) {
-            final ReadPileup normalPileup = pileup.makeFilteredPileup(pe -> isNormalSample(ReadUtils.getSampleName(pe.getRead(), header)));
+        // Germline sites are not inherently active.  The Mutect2 activity profile uses them to phase with nearby somatic sites
+        // and keeps a fraction of germline-only clusters when genotyping germline sites, which generating Permutect training
+        // data implies.  Other activity profiles see only probabilities, so for them germline sites are inactive unless we
+        // genotype germline sites, in which case they are candidates like any other site.
+        // Genotyped panel of normals sites, which Permutect training data uses as examples of artifacts, are candidates like
+        // any other site even if they also look germline, so that germline subsampling never discards them.
+        final SimpleInterval locus = new SimpleInterval(context.getContig(), (int) context.getPosition(), (int) context.getPosition());
+        final boolean genotypedPonSite = MTAC.genotypePonSites && !features.getValues(MTAC.pon, locus).isEmpty();
+        if (!genotypedPonSite && isGermlineSite(pileup, refBase, refInterval, features, bestTumorAltAllele)) {
+            if (usesMutect2ActivityProfile) {
+                return new ActivityProfileState(refInterval, 1.0, ActivityProfileState.Type.GERMLINE, null);
+            } else if (!MTAC.genotypeGermlineSites) {
+                return new ActivityProfileState(refInterval, 0.0, ActivityProfileState.Type.GERMLINE, null);
+            }
+        }
+
+        // likewise, panel of normals sites are not inherently active, but the Mutect2 activity profile uses them for phasing.
+        // We genotype them when generating Permutect training data, which uses them as examples of artifacts.
+        if (!MTAC.genotypePonSites && !features.getValues(MTAC.pon, locus).isEmpty()) {
+            return new ActivityProfileState(refInterval, usesMutect2ActivityProfile ? 1.0 : 0.0, ActivityProfileState.Type.ARTIFACT, null);
+        }
+
+        // if a site is active, count it toward the total of callable sites even if its depth is below the threshold
+        if (pileup.size() < minCallableDepth) {
+            callableSites.increment();
+        }
+        return new ActivityProfileState( refInterval, 1.0, ActivityProfileState.Type.SOMATIC, null);
+    }
+
+    /**
+     * Is the dominant tumor alt allele at this site apparently a germline variant, judging by the matched normal or, in
+     * tumor-only mode, by the germline resource?
+     */
+    private boolean isGermlineSite(final ReadPileup pileup, final byte refBase, final SimpleInterval refInterval,
+                                   final FeatureContext features, final Pair<Integer, ByteArrayList> bestTumorAltAllele) {
+        if (hasNormal()) {  // look for activity in the matched normal
+            final ReadPileup normalPileup = pileup.getPileupForSamples(this::isNormalSample, header);
             normalPileupQualBuffer.accumulateQuals(normalPileup, refBase, MTAC.pcrSnvQual);
             final Pair<Integer, ByteArrayList> bestNormalAltAllele = normalPileupQualBuffer.likeliestIndexAndQuals();
             if (bestNormalAltAllele.getLeft() == bestTumorAltAllele.getLeft()) {
                 final int normalAltCount = bestNormalAltAllele.getRight().size();
                 final double normalQualSum = normalPileupQualBuffer.qualSum(bestNormalAltAllele.getLeft());
-                if (normalAltCount > normalPileup.size() * MAX_ALT_FRACTION_IN_NORMAL && normalQualSum > MAX_NORMAL_QUAL_SUM) {
-                    return new ActivityProfileState(refInterval, 0.0);
-                }
+                // TODO: split this classification -- low AF in normal is probably ARTIFACT, not GERMLINE
+                return normalAltCount > normalPileup.size() * MAX_ALT_FRACTION_IN_NORMAL && normalQualSum > MAX_NORMAL_QUAL_SUM;
             }
-        } else if (!MTAC.genotypeGermlineSites) {
+        } else {    // tumor-only: guess germline variants using the germline resource
             final List<VariantContext> germline = features.getValues(MTAC.germlineResource, refInterval);
 
             for (final VariantContext germlineVC : germline) {
@@ -513,33 +590,26 @@ public final class Mutect2Engine implements AssemblyRegionEvaluator, AutoCloseab
 
                 for (int germlineAltIdx = 0; germlineAltIdx < germlineAlleleFrequencies.size(); germlineAltIdx++) {
                     if (germlineAlleleFrequencies.get(germlineAltIdx) < MTAC.maxPopulationAlleleFrequency) {
+                        // allele is rare in population, might not be germline
                         continue;
                     }
 
                     final Allele germlineAlt = germlineVC.getAlternateAllele(germlineAltIdx);
 
-                    // if it's a substitution that shares its first base with the dominant tumor allele, or if it's an
-                    // indel and the dominant tumor allele is an indel, skip
+                    // if it's a substitution whose alt base at this locus is the dominant tumor allele, or if it's an
+                    // indel and the dominant tumor allele is an indel, it's probably germline.  Note that a multi-base
+                    // substitution in the resource may start before this locus.
                     if (PileupQualBuffer.likeliestIndexIsIndel(bestTumorAltAllele.getLeft()) && germlineAlt.length() != germlineRef.length()) {
-                            return new ActivityProfileState(refInterval, 0.0);
+                        return true;
                     } else if (PileupQualBuffer.likeliestIndexIsSubstitution(bestTumorAltAllele.getLeft()) && germlineAlt.length() == germlineRef.length()
-                            && PileupQualBuffer.getSubstitutionBase(bestTumorAltAllele.getLeft()) == germlineRef.getBases()[0]) {
-                        return new ActivityProfileState(refInterval, 0.0);
+                            && PileupQualBuffer.getSubstitutionBase(bestTumorAltAllele.getLeft()) == germlineAlt.getBases()[refInterval.getStart() - germlineVC.getStart()]) {
+                        return true;
                     }
 
                 }
             }
         }
-
-        if (!MTAC.genotypePonSites && !features.getValues(MTAC.pon, new SimpleInterval(context.getContig(), (int) context.getPosition(), (int) context.getPosition())).isEmpty()) {
-            return new ActivityProfileState(refInterval, 0.0);
-        }
-
-        // if a site is active, count it toward the total of callable sites even if its depth is below the threshold
-        if (pileup.size() < minCallableDepth) {
-            callableSites.increment();
-        }
-        return new ActivityProfileState( refInterval, 1.0, ActivityProfileState.Type.NONE, null);
+        return false;
     }
 
     // NOTE: this is a hack to get around an htsjdk bug: https://github.com/samtools/htsjdk/issues/1228
